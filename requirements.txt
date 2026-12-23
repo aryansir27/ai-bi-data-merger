@@ -8,3 +8,4 @@ pytesseract
 fpdf
 google-genai
 gunicorn 
+pymupdf
