@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gemini AI Smart BI Merger</title>
+    <style>
+        body { font-family: Arial, sans-serif; background: #eef2f5; padding: 15px; margin: 0; }
+        .container { max-width: 600px; margin: auto; background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+        h2 { color: #1a73e8; text-align: center; margin: 0 0 5px; }
+        p.sub { text-align: center; color: #666; font-size: 13px; margin-bottom: 20px; }
+        label { font-weight: bold; display: block; margin-top: 15px; color: #333; font-size: 14px; }
+        input[type="file"], textarea, button { width: 100%; padding: 11px; margin-top: 6px; border-radius: 6px; border: 1px solid #ccc; box-sizing: border-box; font-size: 14px; }
+        textarea { height: 95px; resize: vertical; }
+        .btn-add { background: #34a853; color: white; font-weight: bold; border: none; margin-top: 8px; cursor: pointer; }
+        .btn-submit { background: #1a73e8; color: white; font-weight: bold; border: none; margin-top: 20px; cursor: pointer; font-size: 16px; padding: 13px; }
+        .btn-submit:disabled { background: #9aa0a6; }
+        .file-list { margin-top: 10px; padding: 0; list-style: none; }
+        .file-item { background: #f1f3f4; padding: 8px 12px; border-radius: 6px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; word-break: break-all; }
+        .remove-btn { background: #ea4335; color: white; border: none; border-radius: 4px; padding: 4px 8px; width: auto; margin: 0 0 0 10px; cursor: pointer; font-size: 12px; }
+        .hint { font-size: 12px; color: #666; display: block; margin-top: 4px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h2>Gemini AI Data Merger</h2>
+        <p class="sub">Ek-ek karke multiple files jodein aur apni bhasha mein sheet banwayein</p>
+
+        <form id="uploadForm" method="POST" action="/" enctype="multipart/form-data">
+            <label>1. Files Jodein (Ek-ek karke select kar sakte hain):</label>
+            <input type="file" id="filePicker" multiple accept=".csv,.xlsx,.xls,.pdf,.docx,.png,.jpg,.jpeg">
+            <span class="hint">Dusri file select karne par pehli wali hategi nahi, list mein jud jayegi.</span>
+
+            <!-- Asli hidden input jo sabhi files server ko bhejega -->
+            <input type="file" id="realFileInput" name="files" multiple style="display:none;">
+
+            <ul id="fileList" class="file-list"></ul>
+
+            <label>2. AI ko apni requirement batayein:</label>
+            <textarea name="prompt" required placeholder="Example: Sabhi files ko Student Name se match karo aur ek table banao jisme Student Name, Apaar ID, aur Marks hon. Jinka data missing ho wahan 'N/A' likh do."></textarea>
+
+            <button type="submit" id="submitBtn" class="btn-submit">Data Merge Karein & Preview Dekhein</button>
+        </form>
+    </div>
+
+    <script>
+        const filePicker = document.getElementById('filePicker');
+        const realFileInput = document.getElementById('realFileInput');
+        const fileList = document.getElementById('fileList');
+        const uploadForm = document.getElementById('uploadForm');
+        const submitBtn = document.getElementById('submitBtn');
+
+        // Sabhi selected files ko store karne ke liye
+        const dt = new DataTransfer();
+
+        filePicker.addEventListener('change', function() {
+            for (let i = 0; i < this.files.length; i++) {
+                dt.items.add(this.files[i]);
+            }
+            this.value = ''; // Picker reset taaki same ya dusri file add ho sake
+            updateFileUI();
+        });
+
+        function removeFile(index) {
+            dt.items.remove(index);
+            updateFileUI();
+        }
+
+        function updateFileUI() {
+            realFileInput.files = dt.files;
+            fileList.innerHTML = '';
+            for (let i = 0; i < dt.files.length; i++) {
+                const li = document.createElement('li');
+                li.className = 'file-item';
+                const sizeKB = (dt.files[i].size / 1024).toFixed(1);
+                li.innerHTML = `<span>📄 ${dt.files[i].name} (${sizeKB} KB)</span>
+                                <button type="button" class="remove-btn" onclick="removeFile(${i})">X</button>`;
+                fileList.appendChild(li);
+            }
+        }
+
+        uploadForm.addEventListener('submit', function(e) {
+            if (dt.files.length === 0) {
+                e.preventDefault();
+                alert('Kripya kam se kam ek file upload karein!');
+                return;
+            }
+            submitBtn.disabled = true;
+            submitBtn.innerText = 'AI Data Process kar raha hai... Kripya rukein';
+        });
+    </script>
+</body>
+</html>

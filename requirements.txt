@@ -1,0 +1,9 @@
+flask
+pandas
+openpyxl
+pdfplumber
+python-docx
+pillow
+pytesseract
+fpdf
+google-genai
