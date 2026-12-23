@@ -7,3 +7,4 @@ pillow
 pytesseract
 fpdf
 google-genai
+gunicorn 
