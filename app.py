@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import pandas as pd
 import pdfplumber
 from docx import Document
@@ -16,90 +17,190 @@ OUTPUT_FOLDER = 'outputs'
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
-# Apni Gemini API Key yahan dalein
 API_KEY = os.environ.get("GEMINI_API_KEY")
-
 client = genai.Client(api_key=API_KEY)
 
 LATEST_CSV_PATH = os.path.join(OUTPUT_FOLDER, 'latest_merged.csv')
 LATEST_XLSX_PATH = os.path.join(OUTPUT_FOLDER, 'latest_merged.xlsx')
 LATEST_PDF_PATH = os.path.join(OUTPUT_FOLDER, 'latest_merged.pdf')
 
-def extract_text_from_file(filepath):
-    ext = filepath.rsplit('.', 1)[1].lower()
-    content = ""
 
+def call_gemini_with_retry(prompt_text):
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model='gemini-3.5-flash-lite',
+                contents=prompt_text,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json"
+                )
+            )
+            raw = response.text.strip()
+            if raw.startswith("```json"):
+                raw = raw[7:]
+            if raw.startswith("```"):
+                raw = raw[3:]
+            if raw.endswith("```"):
+                raw = raw[:-3]
+            return json.loads(raw.strip())
+        except Exception as e:
+            last_error = e
+            if "503" in str(e) or "UNAVAILABLE" in str(e):
+                time.sleep(3)
+                continue
+            raise e
+    raise last_error
+
+
+def load_file_as_dataframe(filepath):
+    """Structured files (CSV, Excel, PDF tables, DOCX tables) ko Pandas DataFrame mein load karta hai."""
+    ext = filepath.rsplit('.', 1)[1].lower()
     try:
         if ext == 'csv':
-            df = pd.read_csv(filepath, dtype=str).fillna('')
-            content = df.to_csv(index=False)
+            return pd.read_csv(filepath, dtype=str).fillna('')
         elif ext in ['xls', 'xlsx']:
-            # Excel ke sabhi sheets padhein
-            sheets = pd.read_excel(filepath, sheet_name=None, dtype=str)
-            for sheet_name, df in sheets.items():
-                df = df.fillna('')
-                content += f"\n[Sheet: {sheet_name}]\n" + df.to_csv(index=False)
+            df = pd.read_excel(filepath, dtype=str).fillna('')
+            return df
         elif ext == 'pdf':
+            all_rows = []
             with pdfplumber.open(filepath) as pdf:
-                for i, page in enumerate(pdf.pages):
+                for page in pdf.pages:
                     tables = page.extract_tables()
-                    if tables:
-                        for table in tables:
-                            for row in table:
-                                clean_row = [str(cell).replace('\n', ' ').strip() if cell else '' for cell in row]
-                                content += " | ".join(clean_row) + "\n"
-                    else:
-                        text = page.extract_text()
-                        if text:
-                            content += text + "\n"
+                    for table in tables:
+                        for row in table:
+                            clean_row = [str(cell).replace('\n', ' ').strip() if cell else '' for cell in row]
+                            if any(clean_row):
+                                all_rows.append(clean_row)
+            if len(all_rows) >= 2:
+                headers = all_rows[0]
+                data = [r[:len(headers)] + [''] * (len(headers) - len(r)) for r in all_rows[1:]]
+                return pd.DataFrame(data, columns=headers)
         elif ext == 'docx':
             doc = Document(filepath)
-            for table in doc.tables:
-                for row in table.rows:
-                    content += " | ".join([cell.text.strip().replace('\n', ' ') for cell in row.cells]) + "\n"
+            if doc.tables:
+                all_rows = []
+                for row in doc.tables[0].rows:
+                    all_rows.append([cell.text.strip().replace('\n', ' ') for cell in row.cells])
+                if len(all_rows) >= 2:
+                    return pd.DataFrame(all_rows[1:], columns=all_rows[0])
+    except Exception:
+        return None
+    return None
+
+
+def extract_text_from_file(filepath):
+    """Fallback text extraction (images ya unstructured PDFs ke liye)."""
+    ext = filepath.rsplit('.', 1)[1].lower()
+    content = ""
+    try:
+        if ext in ['png', 'jpg', 'jpeg']:
+            img = Image.open(filepath)
+            content = pytesseract.image_to_string(img)
+        elif ext == 'pdf':
+            with pdfplumber.open(filepath) as pdf:
+                for page in pdf.pages[:15]:
+                    text = page.extract_text()
+                    if text:
+                        content += text + "\n"
+        elif ext == 'docx':
+            doc = Document(filepath)
             for p in doc.paragraphs:
                 if p.text.strip():
                     content += p.text + "\n"
-        elif ext in ['png', 'jpg', 'jpeg']:
-            img = Image.open(filepath)
-            content = pytesseract.image_to_string(img)
     except Exception as e:
         content = f"Error reading file: {str(e)}"
+    return content[:50000]
 
-    return content
 
-def process_with_gemini(combined_text, user_prompt):
-    system_instruction = f"""
-    Aap ek expert Data Engineer hain. Aapko alag-alag files ka raw data diya gaya hai.
-    User ki requirement hai: "{user_prompt}"
+def hybrid_merge_with_ai(dataframes_dict, user_prompt):
+    """
+    AI sirf column headers aur 2 sample rows dekhkar merge plan banata hai.
+    Asli data merge Pandas karta hai (bina row chhode, fast speed mein).
+    """
+    schema_info = {}
+    for fname, df in dataframes_dict.items():
+        schema_info[fname] = {
+            "columns": list(df.columns),
+            "sample_rows": df.head(2).to_dict(orient='records'),
+            "total_rows": len(df)
+        }
 
-    Strict Rules:
-    1. Sabhi files ke data ko carefully padhein aur matching columns (jaise Student Name, Apaar ID, Roll No, Marks etc.) ke base par merge karein.
-    2. Koi bhi valid row chhodein nahi. Agar kisi file mein koi value missing ho to 'N/A' likhein.
-    3. Jawab sirf ek valid JSON array (list of objects) mein dein. Har object ek row hogi.
-    4. Agar data khaali ho ya samajh na aaye to bhi kam se kam ek object return karein jo error bataye.
+    plan_prompt = f"""
+    Aap ek expert Data Engineer hain. User ne multiple files upload ki hain aur ye requirement di hai:
+    "{user_prompt}"
+
+    Ye har file ke column names aur sample rows hain:
+    {json.dumps(schema_info, ensure_ascii=False)}
+
+    Aapka kaam sirf ek JSON merge plan return karna hai is exact format mein:
+    {{
+        "merge_plan": [
+            {{
+                "file": "exact_filename",
+                "join_column": "us file ka exact column name jisse match karna hai (jaise Student Name, Apaar ID, Roll No)"
+            }}
+        ],
+        "output_columns": ["final sheet mein rakhne wale exact column names (ya empty list [] agar sab rakhne hon)"]
+    }}
+
+    Rules:
+    1. Agar sirf 1 file hai, to uske liye join_column mein koi bhi primary column de dein.
+    2. Join column case/space mein thoda alag ho sakta hai (jaise 'Student Name' aur 'Name'), isliye har file ka apna exact column name likhein.
+    3. Sirf valid JSON object return karein.
     """
 
-    full_prompt = f"{system_instruction}\n\n--- UPLOADED FILES DATA ---\n{combined_text}"
+    plan = call_gemini_with_retry(plan_prompt)
+    merge_items = plan.get("merge_plan", [])
 
-    response = client.models.generate_content(
-        model='gemini-3.5-flash-lite',
-        contents=full_prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.1,
-            response_mime_type="application/json"
-        )
-    )
+    if not merge_items:
+        # Fallback: pehli file return karein
+        return list(dataframes_dict.values())[0]
 
-    raw_output = response.text.strip()
-    if raw_output.startswith("```json"):
-        raw_output = raw_output[7:]
-    if raw_output.startswith("```"):
-        raw_output = raw_output[3:]
-    if raw_output.endswith("```"):
-        raw_output = raw_output[:-3]
+    # Har file mein join column ko normalize karke '_merge_key' banayein
+    merged_df = None
+    for item in merge_items:
+        fname = item.get("file")
+        join_col = item.get("join_column")
+        if fname not in dataframes_dict:
+            continue
 
-    return json.loads(raw_output.strip())
+        df = dataframes_dict[fname].copy()
+        df.columns = [str(c).strip() for c in df.columns]
+
+        if join_col in df.columns:
+            df['_merge_key'] = df[join_col].astype(str).str.strip().str.lower()
+        else:
+            # Agar AI ne exact column name miss kiya to pehle column ko key banayein
+            df['_merge_key'] = df.iloc[:, 0].astype(str).str.strip().str.lower()
+
+        if merged_df is None:
+            merged_df = df
+        else:
+            merged_df = pd.merge(
+                merged_df,
+                df,
+                on='_merge_key',
+                how='outer',
+                suffixes=('', f'_{fname[:6]}')
+            )
+
+    if merged_df is None:
+        return list(dataframes_dict.values())[0]
+
+    # Internal key hatayein
+    merged_df = merged_df.drop(columns=['_merge_key'], errors='ignore').fillna('N/A')
+
+    # Agar user ne specific columns maange hain aur AI ne diye hain
+    output_cols = plan.get("output_columns", [])
+    if output_cols:
+        valid_cols = [c for c in output_cols if c in merged_df.columns]
+        if valid_cols:
+            merged_df = merged_df[valid_cols]
+
+    return merged_df
+
 
 def save_pdf_file(df, out_path):
     pdf = FPDF(orientation='L')
@@ -114,13 +215,14 @@ def save_pdf_file(df, out_path):
     pdf.ln()
 
     pdf.set_font("Arial", size=7)
-    for _, row in df.iterrows():
+    for _, row in df.head(500).iterrows():  # PDF crash se bachane ke liye max 500 rows
         for col in cols:
             val = str(row[col]).encode('latin-1', 'replace').decode('latin-1')[:26]
             pdf.cell(col_width, 7, val, border=1)
         pdf.ln()
 
     pdf.output(out_path)
+
 
 @app.route('/', methods=['GET', 'POST'])
 def index():
@@ -131,37 +233,63 @@ def index():
         if not files or not user_prompt:
             return "<h3>Kripya files upload karein aur apni requirement likhein!</h3><a href='/'>Wapas Jayein</a>"
 
-        combined_text = ""
+        dataframes_dict = {}
+        raw_text_fallback = ""
         uploaded_names = []
+
         for file in files:
             if file.filename == '':
                 continue
             path = os.path.join(UPLOAD_FOLDER, file.filename)
             file.save(path)
             uploaded_names.append(file.filename)
-            file_data = extract_text_from_file(path)
-            combined_text += f"\n\n=== FILE: {file.filename} ===\n{file_data}\n"
 
-        if not combined_text.strip():
-            return "<h3>Uploaded files se koi text/data nahi nikla. Kripya file check karein.</h3><a href='/'>Wapas Jayein</a>"
+            df = load_file_as_dataframe(path)
+            if df is not None and not df.empty:
+                dataframes_dict[file.filename] = df
+            else:
+                text = extract_text_from_file(path)
+                if text.strip():
+                    raw_text_fallback += f"\n\n=== FILE: {file.filename} ===\n{text}\n"
 
         try:
-            structured_data = process_with_gemini(combined_text, user_prompt)
-            final_df = pd.DataFrame(structured_data)
+            # Hybrid Mode: Agar sabhi ya zyada files table (CSV/Excel/PDF table) hain
+            if dataframes_dict and not raw_text_fallback:
+                final_df = hybrid_merge_with_ai(dataframes_dict, user_prompt)
+                mode_used = "Fast Hybrid Mode (AI + Pandas)"
+            else:
+                # Fallback AI Mode (Images / Unstructured text)
+                combined_text = raw_text_fallback
+                for fname, df in dataframes_dict.items():
+                    combined_text += f"\n\n=== FILE: {fname} ===\n{df.head(200).to_csv(index=False)}\n"
+
+                fallback_prompt = f"""
+                Aap ek expert Data Engineer hain. User requirement: "{user_prompt}"
+                Sabhi files ke data ko merge karke sirf ek valid JSON array (list of objects) return karein.
+                Missing value ke liye 'N/A' likhein.
+
+                --- DATA ---
+                {combined_text}
+                """
+                structured_data = call_gemini_with_retry(fallback_prompt)
+                final_df = pd.DataFrame(structured_data)
+                mode_used = "Standard AI Mode"
 
             if final_df.empty:
-                return "<h3>AI ne blank sheet banayi. Kripya apna prompt thoda aur clear likhein.</h3><a href='/'>Wapas Jayein</a>"
+                return "<h3>Blank sheet bani. Kripya prompt aur files check karein.</h3><a href='/'>Wapas Jayein</a>"
 
-            # Files pehle se save karke rakhein taaki preview ke baad 1-click download ho sake
             final_df.to_csv(LATEST_CSV_PATH, index=False)
             final_df.to_excel(LATEST_XLSX_PATH, index=False)
             save_pdf_file(final_df, LATEST_PDF_PATH)
 
         except Exception as e:
-            return f"<h3>AI Processing Error:</h3><p>{str(e)}</p><a href='/'>Wapas Jayein</a>"
+            return f"<h3>Processing Error:</h3><p>{str(e)}</p><a href='/'>Wapas Jayein</a>"
 
-        table_html = final_df.to_html(classes='data-table', index=False)
+        # Screen par fast preview ke liye max 200 rows dikhayenge, par Excel/CSV mein POORI rows hongi
+        preview_df = final_df.head(200)
+        table_html = preview_df.to_html(classes='data-table', index=False)
         files_summary = ", ".join(uploaded_names)
+        preview_note = f"(Preview mein pehli 200 rows dikh rahi hain — Excel/CSV download mein poori {len(final_df)} rows hongi)" if len(final_df) > 200 else ""
 
         return f"""
         <html>
@@ -195,8 +323,9 @@ def index():
             </div>
             <h2>AI Merged Report (Preview)</h2>
             <div class="meta">
+                <strong>Mode:</strong> {mode_used}<br>
                 <strong>Files ({len(uploaded_names)}):</strong> {files_summary}<br>
-                <strong>Total Rows:</strong> {len(final_df)}<br>
+                <strong>Total Rows:</strong> {len(final_df)} {preview_note}<br>
                 <strong>Requirement:</strong> {user_prompt}
             </div>
             <div class="table-wrap">
@@ -208,6 +337,7 @@ def index():
 
     return render_template('index.html')
 
+
 @app.route('/download/<fmt>')
 def download(fmt):
     if fmt == 'excel' and os.path.exists(LATEST_XLSX_PATH):
@@ -217,6 +347,7 @@ def download(fmt):
     elif fmt == 'pdf' and os.path.exists(LATEST_PDF_PATH):
         return send_file(LATEST_PDF_PATH, as_attachment=True, download_name='ai_merged_report.pdf')
     return "File nahi mili. Kripya pehle data merge karein."
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=True)
